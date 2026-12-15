@@ -35,9 +35,10 @@ public class Plugin : IPlugin
 
     // Trajectory prediction settings
     private const int TrajectorySegments = 60;
-    private const float PredictionTime = 300f;
+    private const float PredictionTime = 120f;
     private const float SegmentTime = PredictionTime / TrajectorySegments;
     private const int RefreshIntervalMs = 250;
+    private const int safeAltitude = 500;
 
     // Cached trajectory positions
     private readonly Vector3D[] trajectoryPoints =
@@ -60,17 +61,12 @@ public class Plugin : IPlugin
     private Vector3D planetCenter;
     private Vector3D closestTrajectoryPoint;
     private bool hasPlanetIndicator;
+    private Vector3D shipVelocity;
 
-    // velocity fix
-    private Vector3D previousPosition;
-    private int previousPositionTime;
-    private bool hasPreviousPosition;
-    private Vector3D measuredVelocity;
-    private bool hasMeasuredVelocity;
-    private const int VelocityMeasurementIntervalMs = 100;
-
-    private double measuredSpeed;
-    private double reportedSpeed;
+    // closest approach
+    private double closestApproachAltitude;
+    private double closestApproachTime;
+    private MyPlanet closestApproachPlanet;
 
     // Indicator appearance
     private static readonly MyStringId IndicatorMaterial =
@@ -105,10 +101,9 @@ public class Plugin : IPlugin
         Instance = null;
     }
 
-
     public void Update()
     {
-        // Make sure we're in a world and physics is available
+        // Make sure we're in a world and physics is available.
         if (MyAPIGateway.Session == null ||
             MyAPIGateway.Physics == null)
         {
@@ -118,220 +113,50 @@ public class Plugin : IPlugin
             return;
         }
 
-        // Get currently controlled entity
-        var controlled = MyAPIGateway.Session.ControlledObject;
-
-        if (controlled == null)
+        // Find the ship currently being controlled.
+        if (!TryGetControlledGrid(out IMyCubeGrid grid))
             return;
-
-        var entity = controlled.Entity;
-
-        if (entity == null)
-            return;
-
-        // Find the grid containing the controlled entity
-        while (entity != null && entity is not IMyCubeGrid)
-        {
-            entity = entity.Parent;
-        }
-
-        if (entity is not IMyCubeGrid grid)
-            return;
-
-        // Get the game's reported velocity.
-        Vector3 velocity = grid.LinearVelocity;
-        reportedSpeed = velocity.Length();
-
-        // Current ship position.
+        
         Vector3D currentPosition = grid.WorldAABB.Center;
 
-        // Timing and grid tracking.
         int currentTime = Environment.TickCount;
-        bool gridChanged = !ReferenceEquals(grid, lastGrid);
 
-        // Reset measurements when changing ships.
-        if (gridChanged)
-        {
-            hasPreviousPosition = false;
-            hasMeasuredVelocity = false;
-        }
-
-        // Measure actual movement using the grid's world position.
-        Vector3D diagnosticPosition = currentPosition;
-
-        if (!hasPreviousPosition)
-        {
-            previousPosition = diagnosticPosition;
-            previousPositionTime = currentTime;
-            hasPreviousPosition = true;
-        }
-        else
-        {
-            double elapsed =
-                unchecked(currentTime - previousPositionTime) / 1000.0;
-
-            if (elapsed >= VelocityMeasurementIntervalMs / 1000.0)
-            {
-                measuredVelocity =
-                    (diagnosticPosition - previousPosition) / elapsed;
-
-                measuredSpeed = measuredVelocity.Length();
-
-                previousPosition = diagnosticPosition;
-                previousPositionTime = currentTime;
-
-                hasMeasuredVelocity = true;
-            }
-        }
-
-        // Select the velocity used by the predictor.
-        Vector3D predictionVelocity = hasMeasuredVelocity
-            ? measuredVelocity
-            : new Vector3D(velocity.X, velocity.Y, velocity.Z);
-
-        // Ignore stationary ships.
-        if (predictionVelocity.LengthSquared() < 0.25)
+        // Update our velocity measurement.
+        if (!UpdateVelocityMeasurement(grid))
         {
             hasTrajectory = false;
             hasPlanetIndicator = false;
             return;
         }
 
+        bool gridChanged = !ReferenceEquals(grid, lastGrid);
+
+        // Recalculate the trajectory when necessary.
         bool shouldRecalculate =
             !hasTrajectory ||
             gridChanged ||
             unchecked(currentTime - lastCalculationTime) >= RefreshIntervalMs;
 
-        // Calculate trajectory if necessary
         if (shouldRecalculate)
         {
-            Vector3D position = currentPosition;
-            Vector3D currentVelocity = predictionVelocity;
-
-            trajectoryPoints[0] = position;
-
-            // Initial natural gravity
-            Vector3D gravity =
-                MyAPIGateway.Physics.CalculateNaturalGravityAt(
-                    position,
-                    out _
-                );
-
-            // Simulate the next 300 seconds
-            for (int i = 1; i <= TrajectorySegments; i++)
-            {
-                // Velocity Verlet integration
-                Vector3D nextPosition =
-                    position +
-                    currentVelocity * SegmentTime +
-                    gravity * (0.5 * SegmentTime * SegmentTime);
-
-                // Calculate gravity at predicted position
-                Vector3D nextGravity =
-                    MyAPIGateway.Physics.CalculateNaturalGravityAt(
-                        nextPosition,
-                        out _
-                    );
-
-                // Update velocity using average acceleration
-                Vector3D nextVelocity =
-                    currentVelocity +
-                    (gravity + nextGravity) * (0.5 * SegmentTime);
-
-                // Store predicted position
-                trajectoryPoints[i] = nextPosition;
-
-                // Advance simulation
-                position = nextPosition;
-                currentVelocity = nextVelocity;
-                gravity = nextGravity;
-            }
-
-            // Remember calculation state
-            lastGrid = grid;
-            lastCalculationTime = currentTime;
-            hasTrajectory = true;
-
-            UpdatePlanetIndicator();
+            CalculateTrajectory(
+                grid,
+                currentPosition,
+                currentTime
+            );
         }
 
         if (!hasTrajectory)
             return;
 
-        // Keep the cached trajectory attached to the ship
+        // Keep the cached trajectory attached to the ship.
         Vector3D offset = currentPosition - trajectoryPoints[0];
 
-        // Draw all trajectory segments
-        for (int i = 0; i < TrajectorySegments; i++)
-        {
-            Vector3D start = trajectoryPoints[i] + offset;
-            Vector3D end = trajectoryPoints[i + 1] + offset;
-
-            Vector3D segment = end - start;
-
-            double length = segment.Length();
-
-            if (length < 0.01)
-                continue;
-
-            Vector3 direction = segment / length;
-
-            // float lineWidth = 0.5f + (i * 0.2f);
-
-            MyTransparentGeometry.AddLineBillboard(
-                TrajectoryMaterial,
-                new Vector4(1f, 0f, 0f, 1f),
-                start,
-                direction,
-                (float)length,
-                IndicatorWidth,
-                MyBillboard.BlendTypeEnum.Standard
-            );
-        }
-
-        // Draw the planet-to-trajectory distance indicator.
-        if (hasPlanetIndicator)
-        {
-            // Apply the same position offset as the cached trajectory.
-            Vector3D closestPoint =
-                closestTrajectoryPoint + offset;
-
-            Vector3D indicator =
-                closestPoint - planetCenter;
-
-            double distance = indicator.Length();
-
-            if (distance > 0.01)
-            {
-                Vector3 direction = indicator / distance;
-
-                MyTransparentGeometry.AddLineBillboard(
-                    IndicatorMaterial,
-                    new Vector4(1f, 1f, 1f, 1f),
-                    planetCenter,
-                    direction,
-                    (float)distance,
-                    IndicatorWidth,
-                    MyBillboard.BlendTypeEnum.Standard
-                );
-            }
-        }
-
-        // Start a new diagnostic display frame.
-        DebugDisplay.BeginFrame();
-
-        // Draw velocity diagnostics.
-        DebugDisplay.DrawText(
-            $"Reported speed: {reportedSpeed:F2} m/s",
-            Color.White
-        );
-
-        DebugDisplay.DrawText(
-            $"Measured speed: {measuredSpeed:F2} m/s",
-            Color.White
-        );
+        // Draw everything.
+        DrawTrajectory(offset);
+        DrawPlanetIndicator(offset);
+        DrawDiagnostics();
     }
-
 
     // ReSharper disable once UnusedMember.Global
     public void OpenConfigDialog()
@@ -349,75 +174,259 @@ public class Plugin : IPlugin
     private void UpdatePlanetIndicator()
     {
         hasPlanetIndicator = false;
+        closestApproachPlanet = null;
 
-        // Load the planets once, when the world is available.
+        double minimumAltitude = double.MaxValue;
+
+        // Load planets if they haven't been loaded yet.
         if (!planetsLoaded)
         {
             entityBuffer.Clear();
-            planets.Clear();
 
             MyAPIGateway.Entities.GetEntities(
                 entityBuffer,
                 entity => entity is MyPlanet
             );
 
+            planets.Clear();
+
             foreach (IMyEntity entity in entityBuffer)
             {
                 if (entity is MyPlanet planet)
+                {
                     planets.Add(planet);
+                }
             }
 
-            entityBuffer.Clear();
             planetsLoaded = true;
         }
 
-        double bestDistanceSquared = double.MaxValue;
-
-        // Check every cached planet.
+        // Check every planet.
         foreach (MyPlanet planet in planets)
         {
-            if (planet == null || planet.MarkedForClose)
-                continue;
-
             Vector3D center = planet.PositionComp.GetPosition();
 
-            // Check every segment of the predicted trajectory.
-            for (int i = 0; i < TrajectorySegments; i++)
+            // Check every trajectory segment.
+            for (int i = 1; i <= TrajectorySegments; i++)
             {
-                Vector3D a = trajectoryPoints[i];
-                Vector3D b = trajectoryPoints[i + 1];
+                Vector3D start = trajectoryPoints[i - 1];
+                Vector3D end = trajectoryPoints[i];
 
-                Vector3D segment = b - a;
-                Vector3D toCenter = center - a;
+                Vector3D segment = end - start;
 
-                double segmentLengthSquared =
-                    segment.LengthSquared();
+                double segmentLengthSquared = segment.LengthSquared();
 
                 if (segmentLengthSquared < 0.0001)
                     continue;
 
-                // Find the closest point on this segment.
-                double t = Vector3D.Dot(toCenter, segment)
-                    / segmentLengthSquared;
+                // Find the closest point on this segment
+                // to the planet's centre.
+                double t = Vector3D.Dot(center - start, segment)
+                        / segmentLengthSquared;
 
+                // Keep the point inside the segment.
                 t = MathHelper.Clamp(t, 0.0, 1.0);
 
-                Vector3D closestPoint = a + segment * t;
+                Vector3D candidatePoint = start + segment * t;
 
-                double distanceSquared =
-                    Vector3D.DistanceSquared(center, closestPoint);
+                // Calculate actual height above the planet's surface.
+                double altitude =
+                    planet.GetHeightFromSurface(candidatePoint);
 
-                // Keep the closest planet/trajectory combination.
-                if (distanceSquared < bestDistanceSquared)
+                // Is this the closest approach so far?
+                if (altitude < minimumAltitude)
                 {
-                    bestDistanceSquared = distanceSquared;
+                    minimumAltitude = altitude;
 
+                    closestTrajectoryPoint = candidatePoint;
                     planetCenter = center;
-                    closestTrajectoryPoint = closestPoint;
+
+                    closestApproachAltitude = altitude;
+
+                    closestApproachTime =
+                        ((i - 1) + t) * SegmentTime;
+
+                    closestApproachPlanet = planet;
 
                     hasPlanetIndicator = true;
                 }
             }
         }
+
+        if (!hasPlanetIndicator)
+        {
+            closestApproachAltitude = 0;
+            closestApproachTime = 0;
+            closestApproachPlanet = null;
+        }
     }
+
+    private bool TryGetControlledGrid(out IMyCubeGrid grid)
+    {
+        grid = null;
+
+        var controlled = MyAPIGateway.Session.ControlledObject;
+
+        if (controlled == null)
+            return false;
+
+        var entity = controlled.Entity;
+
+        if (entity == null)
+            return false;
+
+        // Find the grid containing the controlled entity.
+        while (entity != null && entity is not IMyCubeGrid)
+        {
+            entity = entity.Parent;
+        }
+
+        if (entity is not IMyCubeGrid foundGrid)
+            return false;
+
+        grid = foundGrid;
+        return true;
+    }
+
+    private bool UpdateVelocityMeasurement(IMyCubeGrid grid)
+    {
+        // First, try to retrieve Flip and Burn's actual velocity.
+        if (FlipAndBurnReader.TryGetVelocity(grid, out Vector3D modVelocity))
+        {
+            shipVelocity = modVelocity;
+        }
+        else
+        {
+            // else just use the basic SE velocity
+            shipVelocity = grid.LinearVelocity;
+        }
+
+        // Ignore stationary ships.
+        return shipVelocity.LengthSquared() >= 0.25;
+    }
+
+    private void CalculateTrajectory(
+        IMyCubeGrid grid,
+        Vector3D currentPosition,
+        int currentTime)
+    {
+        Vector3D position = currentPosition;
+        Vector3D currentVelocity = shipVelocity;
+
+        trajectoryPoints[0] = position;
+
+        // Initial natural gravity.
+        Vector3D gravity =
+            MyAPIGateway.Physics.CalculateNaturalGravityAt(
+                position,
+                out _
+            );
+
+        // Simulate the predicted trajectory.
+        for (int i = 1; i <= TrajectorySegments; i++)
+        {
+            // Velocity Verlet integration.
+            Vector3D nextPosition =
+                position +
+                currentVelocity * SegmentTime +
+                gravity * (0.5 * SegmentTime * SegmentTime);
+
+            // Calculate gravity at predicted position.
+            Vector3D nextGravity =
+                MyAPIGateway.Physics.CalculateNaturalGravityAt(
+                    nextPosition,
+                    out _
+                );
+
+            // Update velocity using average acceleration.
+            Vector3D nextVelocity =
+                currentVelocity +
+                (gravity + nextGravity) * (0.5 * SegmentTime);
+
+            // Store predicted position.
+            trajectoryPoints[i] = nextPosition;
+
+            // Advance simulation.
+            position = nextPosition;
+            currentVelocity = nextVelocity;
+            gravity = nextGravity;
+        }
+
+        // Remember calculation state.
+        lastGrid = grid;
+        lastCalculationTime = currentTime;
+        hasTrajectory = true;
+
+        // Update planetary closest approach.
+        UpdatePlanetIndicator();
+    }
+
+    private void DrawTrajectory(Vector3D offset)
+    {
+        for (int i = 0; i < TrajectorySegments; i++)
+        {
+            Vector3D start = trajectoryPoints[i] + offset;
+            Vector3D end = trajectoryPoints[i + 1] + offset;
+
+            Vector3D segment = end - start;
+
+            double length = segment.Length();
+
+            if (length < 0.01)
+                continue;
+
+            Vector3 direction = segment / length;
+
+            MyTransparentGeometry.AddLineBillboard(
+                TrajectoryMaterial,
+                new Vector4(1f, 0f, 0f, 1f),
+                start,
+                direction,
+                (float)length,
+                IndicatorWidth,
+                MyBillboard.BlendTypeEnum.Standard
+            );
+        }
+    }
+
+    private void DrawPlanetIndicator(Vector3D offset)
+    {
+        if (!hasPlanetIndicator)
+            return;
+
+        // Apply the same position offset as the cached trajectory.
+        Vector3D closestPoint =
+            closestTrajectoryPoint + offset;
+
+        Vector3D indicator =
+            closestPoint - planetCenter;
+
+        double distance = indicator.Length();
+
+        if (distance < 0.01)
+            return;
+
+        Vector3 direction = indicator / distance;
+
+        MyTransparentGeometry.AddLineBillboard(
+            IndicatorMaterial,
+            new Vector4(1f, 1f, 1f, 1f),
+            planetCenter,
+            direction,
+            (float)distance,
+            IndicatorWidth,
+            MyBillboard.BlendTypeEnum.Standard
+        );
+    }
+
+    private void DrawDiagnostics()
+    {
+        DebugDisplay.BeginFrame();
+
+        DebugDisplay.DrawText(
+            $"shipVelocity: {shipVelocity.Length():F2} m/s",
+            Color.White
+        );
+    }
+
 }
